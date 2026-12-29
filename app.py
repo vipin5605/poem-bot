@@ -1,73 +1,79 @@
+import logging
 import os
 from pathlib import Path
 
+import streamlit as st
 from dotenv import load_dotenv
-from flask import Flask, jsonify, render_template, request
 from openai import OpenAI, OpenAIError
 
+# Locally the key comes from .env. On Streamlit Community Cloud, root-level
+# secrets are exposed as environment variables.
 load_dotenv(Path(__file__).with_name(".env"))
 
-# .env currently spells the name OPENAPI_API_KEY, so accept both.
+# Accept the OPENAPI_API_KEY spelling as well.
 API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("OPENAPI_API_KEY")
 MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-PORT = int(os.getenv("PORT", "8000"))
 MAX_HEADING_LENGTH = 200
+SYSTEM_PROMPT = (
+    "You are a poet. The user gives you a heading; write an original "
+    "poem of 3 to 5 short stanzas for it, in the heading's language. "
+    "Return only the poem as plain text, without the heading or Markdown."
+)
 
-app = Flask(__name__)
-client = OpenAI(api_key=API_KEY, timeout=60, max_retries=1) if API_KEY else None
+logger = logging.getLogger(__name__)
 
 
-@app.get("/")
-def index():
-    return render_template("index.html", max_length=MAX_HEADING_LENGTH)
+def write_poem(heading: str) -> str:
+    client = OpenAI(api_key=API_KEY, timeout=60, max_retries=1)
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": heading},
+        ],
+    )
+    return (response.choices[0].message.content or "").strip()
 
 
-@app.post("/api/poem")
-def create_poem():
-    data = request.get_json(silent=True)
-    heading = data.get("heading") if isinstance(data, dict) else None
-    if not isinstance(heading, str) or not heading.strip():
-        return jsonify(error="Please enter a heading."), 400
-    heading = heading.strip()
-    if len(heading) > MAX_HEADING_LENGTH:
-        return jsonify(error=f"Keep the heading under {MAX_HEADING_LENGTH} characters."), 400
-    if client is None:
-        return jsonify(error="No OpenAI API key found. Add OPENAI_API_KEY to .env and restart."), 500
+def describe_error(exc: OpenAIError) -> str:
+    status = getattr(exc, "status_code", None)
+    if status == 401:
+        return "OpenAI rejected the API key. Check the key in the app's settings."
+    if getattr(exc, "code", None) == "insufficient_quota":
+        return "This OpenAI account has no remaining credit. Check its billing page."
+    if status == 429:
+        return "OpenAI is rate limiting requests. Try again shortly."
+    return "Could not get a poem from OpenAI. Please try again."
 
-    try:
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a poet. The user gives you a heading; write an original "
-                        "poem of 3 to 5 short stanzas for it, in the heading's language. "
-                        "Return only the poem as plain text, without the heading or Markdown."
-                    ),
-                },
-                {"role": "user", "content": heading},
-            ],
-        )
-    except OpenAIError as exc:
-        app.logger.error("OpenAI request failed: %s", type(exc).__name__)
-        code = getattr(exc, "code", None)
-        status = getattr(exc, "status_code", None)
-        if status == 401:
-            message = "OpenAI rejected the API key. Check the key in .env."
-        elif code == "insufficient_quota":
-            message = "This OpenAI account has no remaining credit. Check its billing page."
-        elif status == 429:
-            message = "OpenAI is rate limiting requests. Try again shortly."
+
+st.set_page_config(page_title="Poem Bot", page_icon="📜")
+st.title("Poem Bot")
+
+if not API_KEY:
+    st.error("No OpenAI API key found. Add OPENAI_API_KEY to .env or to the app's secrets.")
+    st.stop()
+
+with st.form("poem_form"):
+    heading = st.text_input(
+        "Poem heading", max_chars=MAX_HEADING_LENGTH, placeholder="The last train home"
+    ).strip()
+    submitted = st.form_submit_button("Write poem", type="primary")
+
+if submitted:
+    if not heading:
+        st.warning("Please enter a heading.")
+    else:
+        try:
+            with st.spinner("Writing your poem…"):
+                poem = write_poem(heading)
+        except OpenAIError as exc:
+            logger.error("OpenAI request failed: %s", type(exc).__name__)
+            st.error(describe_error(exc))
         else:
-            message = "Could not get a poem from OpenAI. Please try again."
-        return jsonify(error=message), 502
-
-    poem = (response.choices[0].message.content or "").strip()
-    if not poem:
-        return jsonify(error="No poem came back. Try a different heading."), 502
-    return jsonify(heading=heading, poem=poem)
-
-
-if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=PORT)
+            if poem:
+                # st.text shows both exactly as written, with no Markdown parsing.
+                st.divider()
+                st.text(heading)
+                st.text(poem)
+            else:
+                st.error("No poem came back. Try a different heading.")
